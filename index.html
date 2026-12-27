@@ -1,10 +1,16 @@
-
 <!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>PTO Tracker — Duty Log</title>
+<link rel="manifest" href="./manifest.json">
+<meta name="theme-color" content="#0E141B">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="PTO Tracker">
+<link rel="apple-touch-icon" href="./icons/icon-192.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Oswald:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
@@ -48,7 +54,7 @@ const DEFAULT_SETTINGS = {
   annualUsagePlan: 200,
   planStartYear: 2027,
   projectionEndDate: "2029-12-15",
-  workDayHours: 8,
+  workDayHours: 8.5,
   ptoCap: 420,
   rotationAnchorDate: "2026-01-01",
   rotationOn1: 5,
@@ -58,7 +64,20 @@ const DEFAULT_SETTINGS = {
   retirementDate: "",
   retirementBalanceOverride: "",
   retirementContinueAccrual: true,
+  holidayAnnualHours: 88,
+  compStartingBalance: 0,
+  compCap: 90,
+  compMultiplier: 1.5,
 };
+
+// Time-off types. Entries saved before v10 have no type and are treated as PTO.
+const TYPES = {
+  pto: { label: "PTO", short: "PTO" },
+  holiday: { label: "Floating Holiday", short: "Holiday" },
+  comp: { label: "Comp Time", short: "Comp" },
+};
+const SHIFT_OPTIONS = [8.5, 10];
+const entryType = (e) => (e && TYPES[e.type] ? e.type : "pto");
 
 // ---------------------------------------------------------------------------
 // Storage (plain localStorage — this file runs standalone in any browser)
@@ -167,7 +186,7 @@ function simulateRetirementDrawdown(settings, retirementDateStr, startBalance, c
   const start = toUTC(retirementDateStr);
   const anchorDate = toUTC(settings.lastPaycheckDate);
   const schedule = buildRateSchedule(settings, rateChanges);
-  const hoursPerDay = settings.workDayHours || 8;
+  const hoursPerDay = settings.workDayHours || 8.5;
 
   const payDates = new Set();
   if (continueAccrual) {
@@ -202,6 +221,36 @@ function simulateRetirementDrawdown(settings, retirementDateStr, startBalance, c
   }
 
   return { lastFullDay, exhaustDay, partialHours, hoursPerDay, ranOut: !!exhaustDay };
+}
+
+// ---------------------------------------------------------------------------
+// Comp time ledger — earned (OT hours x multiplier) minus used, in date order.
+// Earnings that would push the balance past the cap are only credited up to the cap.
+// ---------------------------------------------------------------------------
+function compLedger(settings, compEarned, compUsedEntries, asOf, startYear) {
+  // Comp is paid out at the end of every calendar year, so the balance resets to 0 on Jan 1.
+  // "Comp starting balance" is what you carried into startYear (the current year) before logged entries.
+  const cap = Number(settings.compCap) || Infinity;
+  const events = [
+    ...compEarned.map((c) => ({ kind: "earn", date: c.date, id: c.id, hours: Number(c.earned || 0) })),
+    ...compUsedEntries.map((e) => ({ kind: "use", date: e.date, id: e.id, hours: Number(e.hours || 0) })),
+  ].filter((ev) => toUTC(ev.date).getUTCFullYear() >= startYear)
+   .sort((a, b) => (a.date === b.date ? (a.kind === "earn" ? -1 : 1) : a.date < b.date ? -1 : 1));
+  let balance = Number(settings.compStartingBalance) || 0;
+  let curYear = startYear;
+  const credited = {}, payouts = {};
+  let forfeited = 0, earnedYTD = 0, usedYTD = 0;
+  const asOfTime = asOf ? asOf.getTime() : Infinity;
+  for (const ev of events) {
+    if (toUTC(ev.date).getTime() > asOfTime) break;
+    const y = toUTC(ev.date).getUTCFullYear();
+    while (y > curYear) { payouts[curYear] = balance; balance = 0; curYear++; earnedYTD = 0; usedYTD = 0; }
+    if (ev.kind === "earn") {
+      const c = Math.min(ev.hours, Math.max(0, cap - balance));
+      credited[ev.id] = c; forfeited += ev.hours - c; balance += c; earnedYTD += c;
+    } else { balance -= ev.hours; usedYTD += ev.hours; }
+  }
+  return { balance, credited, forfeited, earnedYTD, usedYTD, payouts, year: curYear };
 }
 
 // ---------------------------------------------------------------------------
@@ -365,7 +414,10 @@ function SettingField({ label, value, onChange, type }) {
 function PTODashboard() {
   const readInitialSettings = () => {
     const raw = storage.get("pto-settings");
-    return raw ? { ...DEFAULT_SETTINGS, ...JSON.parse(raw) } : DEFAULT_SETTINGS;
+    const merged = raw ? { ...DEFAULT_SETTINGS, ...JSON.parse(raw) } : { ...DEFAULT_SETTINGS };
+    // v10: a full shift is 8.5 or 10 hrs. Move anyone still on the old 8-hr default to 8.5.
+    if (!SHIFT_OPTIONS.includes(Number(merged.workDayHours))) merged.workDayHours = 8.5;
+    return merged;
   };
   const [settings, setSettings] = useState(readInitialSettings);
   const [entries, setEntries] = useState(() => {
@@ -376,6 +428,15 @@ function PTODashboard() {
     const raw = storage.get("pto-rate-changes");
     return raw ? JSON.parse(raw) : [];
   });
+  const [compEarned, setCompEarned] = useState(() => {
+    const raw = storage.get("pto-comp-earned");
+    return raw ? JSON.parse(raw) : [];
+  });
+  const [logType, setLogType] = useState("pto");
+  const [compFormDate, setCompFormDate] = useState(fmtISO(new Date()));
+  const [compFormOT, setCompFormOT] = useState("");
+  const [compFormNote, setCompFormNote] = useState("");
+  const [logError, setLogError] = useState("");
   const [showSettings, setShowSettings] = useState(false);
   const [logMode, setLogMode] = useState("single");
   const [formDate, setFormDate] = useState(fmtISO(new Date()));
@@ -394,12 +455,38 @@ function PTODashboard() {
   useEffect(() => { storage.set("pto-settings", JSON.stringify(settings)); }, [settings]);
   useEffect(() => { storage.set("pto-entries", JSON.stringify(entries)); }, [entries]);
   useEffect(() => { storage.set("pto-rate-changes", JSON.stringify(rateChanges)); }, [rateChanges]);
+  useEffect(() => { storage.set("pto-comp-earned", JSON.stringify(compEarned)); }, [compEarned]);
 
-  const projection = useProjection(settings, entries, rateChanges, today);
+  // PTO math only looks at PTO entries; holidays and comp time have their own banks.
+  const ptoEntries = useMemo(() => entries.filter((e) => entryType(e) === "pto"), [entries]);
+  const projection = useProjection(settings, ptoEntries, rateChanges, today);
+
+  // Floating holidays — fixed annual bank per calendar year; unused hours are paid out at year end.
+  const holidayUsedByYear = useMemo(() => {
+    const t = {};
+    entries.forEach((e) => { if (entryType(e) === "holiday") { const y = toUTC(e.date).getUTCFullYear(); t[y] = (t[y] || 0) + Number(e.hours || 0); } });
+    return t;
+  }, [entries]);
+  const holidayBank = Number(settings.holidayAnnualHours) || 0;
+  const holidayUsedThisYear = holidayUsedByYear[today.getUTCFullYear()] || 0;
+  const holidayRemaining = holidayBank - holidayUsedThisYear;
+  const holidayUsedNextYear = holidayUsedByYear[today.getUTCFullYear() + 1] || 0;
+
+  // Comp time — balance as of today, plus the balance after any future-dated comp days off.
+  const compUsedEntries = useMemo(() => entries.filter((e) => entryType(e) === "comp"), [entries]);
+  const thisYear = today.getUTCFullYear();
+  const comp = useMemo(() => compLedger(settings, compEarned, compUsedEntries, today, thisYear), [settings, compEarned, compUsedEntries, today, thisYear]);
+  const compAll = useMemo(() => compLedger(settings, compEarned, compUsedEntries, null, thisYear), [settings, compEarned, compUsedEntries, thisYear]);
+  // Balance at Dec 31 of this year (includes anything scheduled later this year) = projected payout.
+  const compYearEnd = useMemo(() => compLedger(settings, compEarned, compUsedEntries, new Date(Date.UTC(thisYear, 11, 31)), thisYear), [settings, compEarned, compUsedEntries, thisYear]);
+  const compBalanceForYear = (y) => compLedger(settings, compEarned, compUsedEntries, new Date(Date.UTC(y, 11, 31)), thisYear).balance;
+  const compCap = Number(settings.compCap) || 0;
+  const compMult = Number(settings.compMultiplier) || 1.5;
+  const hasFutureComp = Math.abs(compYearEnd.balance - comp.balance) > 0.005;
 
   const retirementBalanceAuto = useMemo(
-    () => projectBalanceAt(settings, entries, rateChanges, settings.retirementDate),
-    [settings, entries, rateChanges]
+    () => projectBalanceAt(settings, ptoEntries, rateChanges, settings.retirementDate),
+    [settings, ptoEntries, rateChanges]
   );
   const retirementStartBalance = useMemo(() => {
     const override = settings.retirementBalanceOverride;
@@ -411,12 +498,40 @@ function PTODashboard() {
     [settings, retirementStartBalance, rateChanges]
   );
 
+  // PTO and comp: 15-minute (0.25 hr) steps. Comp is also limited to one full shift per day and to the balance on hand.
+  const compHoursProblem = (hrs, totalHrs = hrs, dateStr = formDate) => {
+    if (logType === "holiday") return "";
+    if (Math.abs(hrs * 4 - Math.round(hrs * 4)) > 1e-9) return `${logType === "comp" ? "Comp time" : "PTO"} is used in 15-minute steps (0.25, 0.5, 0.75 …).`;
+    if (logType !== "comp") return "";
+    if (hrs > settings.workDayHours + 1e-9) return `Comp time can't exceed one full shift (${settings.workDayHours} hrs) per day.`;
+    const y = dateStr ? toUTC(dateStr).getUTCFullYear() : thisYear;
+    if (y < thisYear) return "";
+    const avail = compBalanceForYear(y);
+    if (totalHrs > avail + 1e-9) return `Not enough comp time — ${Math.max(0, avail).toFixed(2)} hrs available in ${y}.`;
+    return "";
+  };
   const addEntry = useCallback(() => {
     const hrs = Number(formHours);
     if (!formDate || !hrs || hrs <= 0) return;
-    setEntries((prev) => [...prev, { id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, date: formDate, hours: hrs, note: formNote.trim() }]);
-    setFormHours(String(settings.workDayHours)); setFormNote("");
-  }, [formDate, formHours, formNote, settings.workDayHours]);
+    const prob = compHoursProblem(hrs); setLogError(prob); if (prob) return;
+    setEntries((prev) => [...prev, { id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, date: formDate, hours: hrs, note: formNote.trim(), type: logType }]);
+    setFormHours(String(logType === "holiday" ? 8 : settings.workDayHours)); setFormNote("");
+  }, [formDate, formHours, formNote, logType, settings.workDayHours, compAll.balance, compEarned, entries]);
+  useEffect(() => { setLogError(""); }, [logType, formHours, rangeHours]);
+
+  const chooseLogType = useCallback((t) => {
+    setLogType(t);
+    const h = String(t === "holiday" ? 8 : settings.workDayHours);
+    setFormHours(h); setRangeHours(h);
+  }, [settings.workDayHours]);
+
+  const addCompEarned = useCallback(() => {
+    const ot = Number(compFormOT);
+    if (!compFormDate || !ot || ot <= 0) return;
+    setCompEarned((prev) => [...prev, { id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, date: compFormDate, otHours: ot, earned: Math.round(ot * compMult * 100) / 100, note: compFormNote.trim() }]);
+    setCompFormOT(""); setCompFormNote("");
+  }, [compFormDate, compFormOT, compFormNote, compMult]);
+  const removeCompEarned = useCallback((id) => setCompEarned((prev) => prev.filter((c) => c.id !== id)), []);
 
   const rangeDates = useMemo(() => {
     if (!rangeStart || !rangeEnd) return [];
@@ -434,13 +549,14 @@ function PTODashboard() {
   const addRangeEntries = useCallback(() => {
     const hrs = Number(rangeHours);
     if (!rangeDates.length || !hrs || hrs <= 0) return;
+    const prob = compHoursProblem(hrs, hrs * rangeDates.length, rangeStart); setLogError(prob); if (prob) return;
     const note = rangeNote.trim();
     setEntries((prev) => [
       ...prev,
-      ...rangeDates.map((d, i) => ({ id: `${Date.now()}-${i}-${Math.random().toString(36).slice(2, 7)}`, date: fmtISO(d), hours: hrs, note })),
+      ...rangeDates.map((d, i) => ({ id: `${Date.now()}-${i}-${Math.random().toString(36).slice(2, 7)}`, date: fmtISO(d), hours: hrs, note, type: logType })),
     ]);
     setRangeNote("");
-  }, [rangeDates, rangeHours, rangeNote]);
+  }, [rangeDates, rangeHours, rangeNote, logType, settings.workDayHours, compAll.balance, compEarned, entries, rangeStart]);
 
   const removeEntry = useCallback((id) => setEntries((prev) => prev.filter((e) => e.id !== id)), []);
 
@@ -456,7 +572,7 @@ function PTODashboard() {
   const [importMsg, setImportMsg] = useState("");
 
   const exportBackup = useCallback(() => {
-    const payload = { app: "pto-tracker", exportedAt: fmtISO(new Date()), settings, entries, rateChanges };
+    const payload = { app: "pto-tracker", exportedAt: fmtISO(new Date()), settings, entries, rateChanges, compEarned };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -466,7 +582,7 @@ function PTODashboard() {
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
-  }, [settings, entries, rateChanges]);
+  }, [settings, entries, rateChanges, compEarned]);
 
   const triggerImport = useCallback(() => {
     if (fileInputRef.current) fileInputRef.current.click();
@@ -485,19 +601,20 @@ function PTODashboard() {
           return;
         }
         const proceed = window.confirm(
-          `Import backup from ${data.exportedAt || "unknown date"}? This replaces your current settings, ${entries.length} logged entr${entries.length === 1 ? "y" : "ies"}, and ${rateChanges.length} rate change${rateChanges.length === 1 ? "" : "s"} currently in this browser.`
+          `Import backup from ${data.exportedAt || "unknown date"}? This replaces your current settings, ${entries.length} logged entr${entries.length === 1 ? "y" : "ies"}, and ${rateChanges.length} rate change${rateChanges.length === 1 ? "" : "s"}, and ${compEarned.length} comp-earned entr${compEarned.length === 1 ? "y" : "ies"} currently on this device.`
         );
         if (!proceed) return;
         setSettings({ ...DEFAULT_SETTINGS, ...data.settings });
         setEntries(Array.isArray(data.entries) ? data.entries : []);
         setRateChanges(Array.isArray(data.rateChanges) ? data.rateChanges : []);
+        setCompEarned(Array.isArray(data.compEarned) ? data.compEarned : []);
         setImportMsg("Backup imported.");
       } catch (err) {
         setImportMsg("Couldn't read that file — is it a PTO Tracker backup JSON?");
       }
     };
     reader.readAsText(file);
-  }, [entries.length, rateChanges.length]);
+  }, [entries.length, rateChanges.length, compEarned.length]);
 
   useEffect(() => {
     if (!importMsg) return;
@@ -508,19 +625,21 @@ function PTODashboard() {
   const sortedEntries = useMemo(() => [...entries].sort((a, b) => (a.date < b.date ? 1 : -1)), [entries]);
   const [showAllYears, setShowAllYears] = useState(false);
   const currentYear = today.getUTCFullYear();
+  const tabEntries = useMemo(() => sortedEntries.filter((e) => entryType(e) === logType), [sortedEntries, logType]);
   const visibleEntries = useMemo(
-    () => showAllYears ? sortedEntries : sortedEntries.filter((e) => toUTC(e.date).getUTCFullYear() >= currentYear),
-    [sortedEntries, showAllYears, currentYear]
+    () => showAllYears ? tabEntries : tabEntries.filter((e) => toUTC(e.date).getUTCFullYear() >= currentYear),
+    [tabEntries, showAllYears, currentYear]
   );
-  const hiddenPastCount = sortedEntries.length - visibleEntries.length;
+  const hiddenPastCount = tabEntries.length - visibleEntries.length;
   const sortedRateChanges = useMemo(() => [...rateChanges].sort((a, b) => (a.effectiveDate < b.effectiveDate ? 1 : -1)), [rateChanges]);
   const usageByYear = useMemo(() => {
     const totals = {};
     entries.forEach((e) => {
       const y = toUTC(e.date).getUTCFullYear();
-      totals[y] = (totals[y] || 0) + Number(e.hours || 0);
+      if (!totals[y]) totals[y] = { pto: 0, holiday: 0, comp: 0 };
+      totals[y][entryType(e)] += Number(e.hours || 0);
     });
-    return Object.keys(totals).map((y) => ({ year: Number(y), hours: totals[y] })).sort((a, b) => b.year - a.year);
+    return Object.keys(totals).map((y) => ({ year: Number(y), ...totals[y], hours: totals[y].pto + totals[y].holiday + totals[y].comp })).sort((a, b) => b.year - a.year);
   }, [entries]);
   const usagePct = projection.planThisYear ? Math.min(100, (projection.usedThisYear / projection.planThisYear) * 100) : 0;
 
@@ -564,6 +683,21 @@ function PTODashboard() {
           </div>
         )}
 
+        {/* Tabs */}
+        <div style={{ display: "flex", marginBottom: 24, border: `1px solid ${COLOR.rule}`, background: COLOR.surface }}>
+          {[
+            ["pto", "PTO", projection.currentBalance],
+            ["holiday", "Holidays", holidayRemaining],
+            ["comp", "Comp", comp.balance],
+          ].map(([t, label, bal], i) => (
+            <button key={t} onClick={() => chooseLogType(t)}
+              style={{ flex: 1, padding: "10px 6px", border: "none", borderLeft: i ? `1px solid ${COLOR.rule}` : "none", borderBottom: `2px solid ${logType === t ? COLOR.gold : "transparent"}`, background: logType === t ? COLOR.goldSoft : "transparent", color: logType === t ? COLOR.gold : COLOR.textMuted, cursor: "pointer" }}>
+              <div style={{ fontFamily: FONT_DISPLAY, fontSize: 14, textTransform: "uppercase", letterSpacing: "0.06em" }}>{label}</div>
+              <div className="tabular-nums" style={{ fontFamily: FONT_MONO, fontSize: 11, marginTop: 2, color: logType === t ? COLOR.gold : COLOR.textFaint }}>{bal.toFixed(2)} hrs</div>
+            </button>
+          ))}
+        </div>
+
         {/* Settings panel */}
         {showSettings && (
           <div style={{ marginBottom: 24, padding: 16, display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 16, background: COLOR.surface, border: `1px solid ${COLOR.rule}` }}>
@@ -574,19 +708,31 @@ function PTODashboard() {
             <SettingField label="Pay frequency (days)" value={settings.payFrequencyDays} type="number" onChange={(v) => setSettings((s) => ({ ...s, payFrequencyDays: Number(v) }))} />
             <SettingField label="Planned annual usage (hrs)" value={settings.annualUsagePlan} type="number" onChange={(v) => setSettings((s) => ({ ...s, annualUsagePlan: Number(v) }))} />
             <SettingField label="Plan starts (year)" value={settings.planStartYear} type="number" onChange={(v) => setSettings((s) => ({ ...s, planStartYear: Number(v) }))} />
-            <SettingField label="Hours per work day" value={settings.workDayHours} type="number" onChange={(v) => setSettings((s) => ({ ...s, workDayHours: Number(v) }))} />
+            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+              <label style={{ fontSize: 10, textTransform: "uppercase", letterSpacing: "0.05em", color: COLOR.textFaint }}>Full shift (hrs)</label>
+              <select value={settings.workDayHours} onChange={(e) => { const v = Number(e.target.value); setSettings((s) => ({ ...s, workDayHours: v })); if (logType !== "holiday") { setFormHours(String(v)); setRangeHours(String(v)); } }}
+                style={{ padding: "6px 8px", fontSize: 14, outline: "none", background: COLOR.surfaceRaised, border: `1px solid ${COLOR.rule}`, color: COLOR.textPrimary, fontFamily: FONT_MONO }}>
+                {SHIFT_OPTIONS.map((h) => <option key={h} value={h}>{h} hrs</option>)}
+              </select>
+            </div>
             <SettingField label="PTO cap (hrs)" value={settings.ptoCap} type="number" onChange={(v) => setSettings((s) => ({ ...s, ptoCap: Number(v) }))} />
             <SettingField label="Rotation anchor (1st day on)" value={settings.rotationAnchorDate} type="date" onChange={(v) => setSettings((s) => ({ ...s, rotationAnchorDate: v }))} />
             <SettingField label="Days on (block 1)" value={settings.rotationOn1} type="number" onChange={(v) => setSettings((s) => ({ ...s, rotationOn1: Number(v) }))} />
             <SettingField label="Days off (block 1)" value={settings.rotationOff1} type="number" onChange={(v) => setSettings((s) => ({ ...s, rotationOff1: Number(v) }))} />
             <SettingField label="Days on (block 2)" value={settings.rotationOn2} type="number" onChange={(v) => setSettings((s) => ({ ...s, rotationOn2: Number(v) }))} />
             <SettingField label="Days off (block 2)" value={settings.rotationOff2} type="number" onChange={(v) => setSettings((s) => ({ ...s, rotationOff2: Number(v) }))} />
+            <SettingField label="Floating holiday hrs / year" value={settings.holidayAnnualHours} type="number" onChange={(v) => setSettings((s) => ({ ...s, holidayAnnualHours: Number(v) }))} />
+            <SettingField label={`Comp balance carried in (${today.getUTCFullYear()})`} value={settings.compStartingBalance} type="number" onChange={(v) => setSettings((s) => ({ ...s, compStartingBalance: Number(v) }))} />
+            <SettingField label="Comp time cap (hrs)" value={settings.compCap} type="number" onChange={(v) => setSettings((s) => ({ ...s, compCap: Number(v) }))} />
+            <SettingField label="Comp multiplier (x OT hrs)" value={settings.compMultiplier} type="number" onChange={(v) => setSettings((s) => ({ ...s, compMultiplier: Number(v) }))} />
             <div style={{ gridColumn: "1 / -1" }}>
               <SettingField label="Project balance through" value={settings.projectionEndDate} type="date" onChange={(v) => setSettings((s) => ({ ...s, projectionEndDate: v }))} />
             </div>
           </div>
         )}
 
+        {logType === "pto" && (
+          <React.Fragment>
         {/* Balance readout */}
         <div style={{ marginBottom: 24, padding: "24px 22px", background: COLOR.surface, borderTop: `2px solid ${COLOR.gold}`, borderBottom: `2px solid ${COLOR.gold}` }}>
           <div style={{ fontSize: 10, letterSpacing: "0.2em", textTransform: "uppercase", color: COLOR.textFaint, marginBottom: 4 }}>Current Balance · as of {fmtShort(today)}</div>
@@ -687,9 +833,109 @@ function PTODashboard() {
           )}
         </div>
 
+          </React.Fragment>
+        )}
+
+        {logType === "holiday" && (
+          <div style={{ marginBottom: 32 }}>
+          <div style={{ padding: "16px 18px", background: COLOR.surface, border: `1px solid ${COLOR.rule}`, borderTop: `2px solid ${COLOR.gold}` }}>
+            <div style={{ fontSize: 10, letterSpacing: "0.2em", textTransform: "uppercase", color: COLOR.textFaint, marginBottom: 4 }}>Floating Holidays · {today.getUTCFullYear()}</div>
+            <div className="tabular-nums" style={{ fontFamily: FONT_MONO, fontSize: 28, lineHeight: 1.1, color: holidayRemaining < 0 ? COLOR.negative : COLOR.textPrimary }}>
+              {holidayRemaining.toFixed(2)}<span style={{ fontSize: 13, marginLeft: 6, color: COLOR.goldDim }}>HRS LEFT</span>
+            </div>
+            <div style={{ marginTop: 4, fontSize: 12, color: COLOR.textMuted, fontFamily: FONT_MONO }}>
+              {holidayUsedThisYear.toFixed(2)} of {holidayBank.toFixed(0)} used · ≈ {(holidayRemaining / 8).toFixed(1)} full holidays
+            </div>
+            <div style={{ height: 4, width: "100%", background: COLOR.ruleFaint, marginTop: 10 }}>
+              <div style={{ height: 4, width: `${holidayBank ? Math.min(100, (holidayUsedThisYear / holidayBank) * 100) : 0}%`, background: COLOR.gold }} />
+            </div>
+            <div style={{ marginTop: 8, fontSize: 10, color: COLOR.textFaint, fontFamily: FONT_MONO }}>
+              Use in 8-hr (full) or 4-hr (half) blocks · resets Jan 1 · unused hours paid out at year end
+              {holidayUsedNextYear > 0 && <span style={{ color: COLOR.gold }}> · {holidayUsedNextYear.toFixed(2)} hrs already scheduled in {today.getUTCFullYear() + 1}</span>}
+            </div>
+          </div>
+          </div>
+        )}
+
+        {logType === "comp" && (
+          <React.Fragment>
+            <div style={{ marginBottom: 32 }}>
+          <div style={{ padding: "16px 18px", background: COLOR.surface, border: `1px solid ${COLOR.rule}`, borderTop: `2px solid ${COLOR.gold}` }}>
+            <div style={{ fontSize: 10, letterSpacing: "0.2em", textTransform: "uppercase", color: COLOR.textFaint, marginBottom: 4 }}>Comp Time · as of {fmtShort(today)}</div>
+            <div className="tabular-nums" style={{ fontFamily: FONT_MONO, fontSize: 28, lineHeight: 1.1, color: comp.balance < 0 ? COLOR.negative : COLOR.textPrimary }}>
+              {comp.balance.toFixed(2)}<span style={{ fontSize: 13, marginLeft: 6, color: COLOR.goldDim }}>HRS</span>
+            </div>
+            <div style={{ marginTop: 4, fontSize: 12, color: COLOR.textMuted, fontFamily: FONT_MONO }}>
+              +{comp.earnedYTD.toFixed(2)} earned / -{comp.usedYTD.toFixed(2)} used in {today.getUTCFullYear()}
+              {hasFutureComp && <span style={{ color: COLOR.gold }}> · {compYearEnd.balance.toFixed(2)} after scheduled</span>}
+            </div>
+            <div style={{ display: "flex", justifyContent: "space-between", fontSize: 10, marginTop: 10, marginBottom: 4, fontFamily: FONT_MONO, color: COLOR.textFaint }}>
+              <span>CAP {compCap.toFixed(0)} HRS</span>
+              <span style={{ color: comp.balance >= compCap - 0.005 ? COLOR.negative : COLOR.textFaint }}>{compCap ? Math.min(100, Math.max(0, (comp.balance / compCap) * 100)).toFixed(0) : 0}%</span>
+            </div>
+            <div style={{ height: 4, width: "100%", background: COLOR.ruleFaint }}>
+              <div style={{ height: 4, width: `${compCap ? Math.min(100, Math.max(0, (comp.balance / compCap) * 100)) : 0}%`, background: comp.balance >= compCap - 0.005 ? COLOR.negative : COLOR.gold }} />
+            </div>
+            <div style={{ marginTop: 8, fontSize: 10, color: COLOR.textFaint, fontFamily: FONT_MONO }}>
+              Use in 15-min steps up to a full shift · unused balance paid out at year end ({Math.max(0, compYearEnd.balance).toFixed(2)} hrs projected Dec 31) · resets to 0 Jan 1
+            </div>
+            {compAll.forfeited > 0.005 && (
+              <div style={{ marginTop: 6, fontSize: 11, color: COLOR.negative, fontFamily: FONT_MONO }}>
+                {compAll.forfeited.toFixed(2)} earned hrs went over the {compCap.toFixed(0)}-hr cap and weren't credited
+              </div>
+            )}
+          </div>
+            </div>
+        {/* Comp time earned */}
+        <div style={sectionLabel}>Comp Time Earned</div>
+        <div style={{ marginBottom: 12, padding: 14, display: "flex", flexWrap: "wrap", gap: 12, alignItems: "flex-end", background: COLOR.surface, border: `1px solid ${COLOR.rule}` }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <label style={labelStyle}>Date worked</label>
+            <input type="date" value={compFormDate} onChange={(e) => setCompFormDate(e.target.value)} style={{ ...inputStyle, fontFamily: FONT_MONO }} />
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <label style={labelStyle}>OT hours worked</label>
+            <input type="number" min="0.25" step="0.25" placeholder="e.g. 4" value={compFormOT} onChange={(e) => setCompFormOT(e.target.value)} className="tabular-nums" style={{ ...inputStyle, fontFamily: FONT_MONO, width: 110 }} />
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 4, flex: 1, minWidth: 160 }}>
+            <label style={labelStyle}>Note (optional)</label>
+            <input type="text" placeholder="e.g. held over, court" value={compFormNote} onChange={(e) => setCompFormNote(e.target.value)} style={{ ...inputStyle, width: "100%" }} />
+          </div>
+          <button onClick={addCompEarned} style={{ display: "flex", alignItems: "center", gap: 6, padding: "8px 16px", fontSize: 14, fontWeight: 500, background: COLOR.gold, color: "#1A1400", border: "none", cursor: "pointer" }}>
+            <PlusIcon size={14} /> Add Comp
+          </button>
+          <div style={{ fontSize: 10, width: "100%", color: COLOR.textFaint, fontFamily: FONT_MONO }}>
+            {Number(compFormOT) > 0
+              ? `${Number(compFormOT).toFixed(2)} OT hrs × ${compMult} = +${(Number(compFormOT) * compMult).toFixed(2)} comp hrs${comp.balance + Number(compFormOT) * compMult > compCap ? ` — only ${Math.max(0, compCap - comp.balance).toFixed(2)} fit under the ${compCap.toFixed(0)}-hr cap` : ""}`
+              : `Enter overtime hours worked — comp is credited at ${compMult}× (4 OT hrs = ${(4 * compMult).toFixed(2)} comp hrs). Log comp hours you take off in the section below.`}
+          </div>
+        </div>
+        {compEarned.length > 0 && (
+          <div style={{ border: `1px solid ${COLOR.rule}`, marginBottom: 32 }}>
+            {[...compEarned].sort((a, b) => (a.date < b.date ? 1 : -1)).map((c, i) => {
+              const cr = compAll.credited[c.id];
+              const short = cr != null && cr < Number(c.earned) - 0.005;
+              return (
+                <div key={c.id} style={rowStyle(i)}>
+                  <span className="tabular-nums" style={{ width: 112, flexShrink: 0, fontFamily: FONT_MONO, color: COLOR.textMuted }}>{fmtChip(toUTC(c.date))}</span>
+                  <span className="tabular-nums" style={{ width: 72, flexShrink: 0, fontFamily: FONT_MONO, color: COLOR.positive }}>+{Number(c.earned).toFixed(2)}</span>
+                  <span className="tabular-nums" style={{ width: 84, flexShrink: 0, fontSize: 11, fontFamily: FONT_MONO, color: short ? COLOR.negative : COLOR.textFaint }}>
+                    {short ? `${cr.toFixed(2)} credited` : `${Number(c.otHours).toFixed(2)} OT`}
+                  </span>
+                  <span style={{ flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", color: c.note ? COLOR.textPrimary : COLOR.textFaint }}>{c.note || "—"}</span>
+                  <button onClick={() => removeCompEarned(c.id)} style={{ flexShrink: 0, padding: 4, background: "none", border: "none", color: COLOR.textFaint, cursor: "pointer" }} aria-label="Delete comp entry"><TrashIcon size={14} /></button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+          </React.Fragment>
+        )}
+
         {/* Log time off */}
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 12 }}>
-          <div style={sectionLabel}>Log Time Off</div>
+          <div style={sectionLabel}>{logType === "comp" ? "Log Comp Time Used" : logType === "holiday" ? "Log Holiday Used" : "Log Time Off"}</div>
           <div style={{ display: "flex", border: `1px solid ${COLOR.rule}` }}>
             <button onClick={() => setLogMode("single")}
               style={{ fontSize: 11, padding: "4px 12px", fontFamily: FONT_MONO, background: logMode === "single" ? COLOR.goldSoft : "transparent", color: logMode === "single" ? COLOR.gold : COLOR.textMuted, border: "none", cursor: "pointer" }}>
@@ -710,14 +956,20 @@ function PTODashboard() {
             </div>
             <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
               <label style={labelStyle}>Hours</label>
-              <input type="number" min="0.25" step="0.25" value={formHours} onChange={(e) => setFormHours(e.target.value)} className="tabular-nums" style={{ ...inputStyle, fontFamily: FONT_MONO, width: 90 }} />
+              {logType === "holiday" ? (
+                <select value={formHours} onChange={(e) => setFormHours(e.target.value)} style={{ ...inputStyle, fontFamily: FONT_MONO, width: 110 }}>
+                  <option value="8">8 (full)</option><option value="4">4 (half)</option>
+                </select>
+              ) : (
+                <input type="number" min="0.25" step="0.25" max={logType === "comp" ? settings.workDayHours : undefined} value={formHours} onChange={(e) => setFormHours(e.target.value)} className="tabular-nums" style={{ ...inputStyle, fontFamily: FONT_MONO, width: 90 }} />
+              )}
             </div>
             <div style={{ display: "flex", flexDirection: "column", gap: 4, flex: 1, minWidth: 160 }}>
               <label style={labelStyle}>Note (optional)</label>
               <input type="text" placeholder="e.g. day off" value={formNote} onChange={(e) => setFormNote(e.target.value)} style={{ ...inputStyle, width: "100%" }} />
             </div>
             <button onClick={addEntry} style={{ display: "flex", alignItems: "center", gap: 6, padding: "8px 16px", fontSize: 14, fontWeight: 500, background: COLOR.gold, color: "#1A1400", border: "none", cursor: "pointer" }}>
-              <PlusIcon size={14} /> Log
+              <PlusIcon size={14} /> Log {TYPES[logType].short}
             </button>
           </div>
         ) : (
@@ -732,7 +984,13 @@ function PTODashboard() {
             </div>
             <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
               <label style={labelStyle}>Hours / day</label>
-              <input type="number" min="0.25" step="0.25" value={rangeHours} onChange={(e) => setRangeHours(e.target.value)} className="tabular-nums" style={{ ...inputStyle, fontFamily: FONT_MONO, width: 90 }} />
+              {logType === "holiday" ? (
+                <select value={rangeHours} onChange={(e) => setRangeHours(e.target.value)} style={{ ...inputStyle, fontFamily: FONT_MONO, width: 110 }}>
+                  <option value="8">8 (full)</option><option value="4">4 (half)</option>
+                </select>
+              ) : (
+                <input type="number" min="0.25" step="0.25" max={logType === "comp" ? settings.workDayHours : undefined} value={rangeHours} onChange={(e) => setRangeHours(e.target.value)} className="tabular-nums" style={{ ...inputStyle, fontFamily: FONT_MONO, width: 90 }} />
+              )}
             </div>
             <div style={{ display: "flex", flexDirection: "column", gap: 4, flex: 1, minWidth: 160 }}>
               <label style={labelStyle}>Note (optional)</label>
@@ -756,7 +1014,12 @@ function PTODashboard() {
             </div>
           </div>
         )}
-        {sortedEntries.length > 0 && (
+        {(logError || logType !== "holiday") && (
+          <div style={{ marginTop: -4, marginBottom: 12, fontSize: 11, fontFamily: FONT_MONO, color: logError ? COLOR.negative : COLOR.textFaint }}>
+            {logError || (logType === "comp" ? `Comp can be used in 15-min steps (0.25 hr) up to a full ${settings.workDayHours}-hr shift per day.` : "PTO can be used in 15-min steps (0.25 hr).")}
+          </div>
+        )}
+        {tabEntries.length > 0 && (
           <div style={{ border: `1px solid ${COLOR.rule}`, marginBottom: 16 }}>
             {visibleEntries.map((e, i) => (
               <div key={e.id} style={rowStyle(i)}>
@@ -778,23 +1041,27 @@ function PTODashboard() {
         )}
 
         {/* Usage by year */}
-        {usageByYear.length > 0 && (
+        {usageByYear.some((r) => r[logType] > 0) && (
           <React.Fragment>
-            <div style={sectionLabel}>Usage by Year</div>
+            <div style={sectionLabel}>{TYPES[logType].label} Used by Year</div>
             <div style={{ border: `1px solid ${COLOR.rule}`, marginBottom: 32 }}>
-              {usageByYear.map((row, i) => (
+              {usageByYear.filter((r) => r[logType] > 0).map((row, i) => (
                 <div key={row.year} style={rowStyle(i)}>
                   <span className="tabular-nums" style={{ width: 64, flexShrink: 0, fontFamily: FONT_MONO, color: COLOR.textPrimary }}>{row.year}</span>
-                  <span className="tabular-nums" style={{ width: 96, flexShrink: 0, fontFamily: FONT_MONO, color: COLOR.negative }}>-{row.hours.toFixed(2)} hrs</span>
-                  <span className="tabular-nums" style={{ flex: 1, fontFamily: FONT_MONO, color: COLOR.textMuted }}>≈ {(row.hours / settings.workDayHours).toFixed(1)} days</span>
+                  <span className="tabular-nums" style={{ width: 96, flexShrink: 0, fontFamily: FONT_MONO, color: COLOR.negative }}>-{row[logType].toFixed(2)} hrs</span>
+                  <span className="tabular-nums" style={{ flex: 1, fontFamily: FONT_MONO, color: COLOR.textMuted }}>
+                    {logType === "holiday" ? `≈ ${(row.holiday / 8).toFixed(1)} holidays of ${holidayBank / 8}` : `≈ ${(row[logType] / settings.workDayHours).toFixed(1)} days`}
+                  </span>
                 </div>
               ))}
             </div>
           </React.Fragment>
         )}
 
+        {logType === "pto" && (
+          <React.Fragment>
         {/* Rate change schedule */}
-        <div style={sectionLabel}>Accrual Rate Schedule</div>
+        <div style={sectionLabel}>PTO Accrual Rate Schedule</div>
         <div style={{ marginBottom: 12, padding: 14, display: "flex", flexWrap: "wrap", gap: 12, alignItems: "flex-end", background: COLOR.surface, border: `1px solid ${COLOR.rule}` }}>
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
             <label style={labelStyle}>Effective date</label>
@@ -822,6 +1089,9 @@ function PTODashboard() {
           </div>
         )}
 
+          </React.Fragment>
+        )}
+
         <div style={{ fontSize: 10, color: COLOR.textFaint, fontFamily: FONT_MONO }}>
           {entries.length} entr{entries.length === 1 ? "y" : "ies"} logged · saved to this browser only — hit Export above periodically to keep a backup
         </div>
@@ -831,6 +1101,11 @@ function PTODashboard() {
 }
 
 ReactDOM.createRoot(document.getElementById("root")).render(<PTODashboard />);
+
+// Offline support + automatic updates (service-worker.js caches the app on first open).
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => { navigator.serviceWorker.register("./service-worker.js").catch(() => {}); });
+}
 </script>
 </body>
 </html>
