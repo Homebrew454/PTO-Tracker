@@ -1,4 +1,4 @@
-const CACHE_NAME = "pto-tracker-v15";
+const CACHE_NAME = "pto-tracker-v16";
 const APP_SHELL = [
   "./",
   "./index.html",
@@ -39,10 +39,15 @@ self.addEventListener("fetch", (event) => {
       .then((res) => {
         if (res && (res.ok || res.type === "opaque")) {
           const clone = res.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(isPage ? "./index.html" : req, clone)).catch(() => {});
+          caches.open(CACHE_NAME).then((cache) => {
+            if (!isPage) return cache.put(req.url, clone);
+            // The app opens at both "./" and "./index.html" — keep both pointing at the newest page.
+            const scope = self.registration.scope;
+            return Promise.all([cache.put(new URL("./", scope).href, clone.clone()), cache.put(new URL("./index.html", scope).href, clone)]);
+          }).catch(() => {});
         }
         return res;
       })
-      .catch(() => caches.match(req).then((hit) => hit || (isPage ? caches.match("./index.html") : undefined)))
+      .catch(() => caches.match(req.url).then((hit) => hit || (isPage ? caches.match(new URL("./index.html", self.registration.scope).href) : undefined)))
   );
 });
