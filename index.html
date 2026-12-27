@@ -77,6 +77,10 @@ const TYPES = {
   comp: { label: "Comp Time", short: "Comp" },
 };
 const SHIFT_OPTIONS = [8.5, 10];
+// A whole day of PTO counts as 8 hrs on an 8.5-hr shift, 10 hrs on a 10-hr shift.
+// Floating holidays are always 8 (or 4); comp can be used up to the full shift.
+const ptoDayHours = (s) => (Number(s.workDayHours) >= 10 ? 10 : 8);
+const defaultHoursFor = (type, s) => (type === "holiday" ? 8 : type === "comp" ? Number(s.workDayHours) : ptoDayHours(s));
 const entryType = (e) => (e && TYPES[e.type] ? e.type : "pto");
 
 // ---------------------------------------------------------------------------
@@ -186,7 +190,7 @@ function simulateRetirementDrawdown(settings, retirementDateStr, startBalance, c
   const start = toUTC(retirementDateStr);
   const anchorDate = toUTC(settings.lastPaycheckDate);
   const schedule = buildRateSchedule(settings, rateChanges);
-  const hoursPerDay = settings.workDayHours || 8.5;
+  const hoursPerDay = ptoDayHours(settings);
 
   const payDates = new Set();
   if (continueAccrual) {
@@ -440,11 +444,11 @@ function PTODashboard() {
   const [showSettings, setShowSettings] = useState(false);
   const [logMode, setLogMode] = useState("single");
   const [formDate, setFormDate] = useState(fmtISO(new Date()));
-  const [formHours, setFormHours] = useState(() => String(readInitialSettings().workDayHours));
+  const [formHours, setFormHours] = useState(() => String(ptoDayHours(readInitialSettings())));
   const [formNote, setFormNote] = useState("");
   const [rangeStart, setRangeStart] = useState(fmtISO(new Date()));
   const [rangeEnd, setRangeEnd] = useState(fmtISO(new Date()));
-  const [rangeHours, setRangeHours] = useState(() => String(readInitialSettings().workDayHours));
+  const [rangeHours, setRangeHours] = useState(() => String(ptoDayHours(readInitialSettings())));
   const [onlyWorkDays, setOnlyWorkDays] = useState(true);
   const [rangeNote, setRangeNote] = useState("");
   const [rateFormDate, setRateFormDate] = useState(fmtISO(new Date()));
@@ -515,13 +519,13 @@ function PTODashboard() {
     if (!formDate || !hrs || hrs <= 0) return;
     const prob = compHoursProblem(hrs); setLogError(prob); if (prob) return;
     setEntries((prev) => [...prev, { id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, date: formDate, hours: hrs, note: formNote.trim(), type: logType }]);
-    setFormHours(String(logType === "holiday" ? 8 : settings.workDayHours)); setFormNote("");
+    setFormHours(String(defaultHoursFor(logType, settings))); setFormNote("");
   }, [formDate, formHours, formNote, logType, settings.workDayHours, compAll.balance, compEarned, entries]);
   useEffect(() => { setLogError(""); }, [logType, formHours, rangeHours]);
 
   const chooseLogType = useCallback((t) => {
     setLogType(t);
-    const h = String(t === "holiday" ? 8 : settings.workDayHours);
+    const h = String(defaultHoursFor(t, settings));
     setFormHours(h); setRangeHours(h);
   }, [settings.workDayHours]);
 
@@ -710,7 +714,7 @@ function PTODashboard() {
             <SettingField label="Plan starts (year)" value={settings.planStartYear} type="number" onChange={(v) => setSettings((s) => ({ ...s, planStartYear: Number(v) }))} />
             <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
               <label style={{ fontSize: 10, textTransform: "uppercase", letterSpacing: "0.05em", color: COLOR.textFaint }}>Full shift (hrs)</label>
-              <select value={settings.workDayHours} onChange={(e) => { const v = Number(e.target.value); setSettings((s) => ({ ...s, workDayHours: v })); if (logType !== "holiday") { setFormHours(String(v)); setRangeHours(String(v)); } }}
+              <select value={settings.workDayHours} onChange={(e) => { const v = Number(e.target.value); setSettings((s) => ({ ...s, workDayHours: v })); const h = String(defaultHoursFor(logType, { workDayHours: v })); setFormHours(h); setRangeHours(h); }}
                 style={{ padding: "6px 8px", fontSize: 14, outline: "none", background: COLOR.surfaceRaised, border: `1px solid ${COLOR.rule}`, color: COLOR.textPrimary, fontFamily: FONT_MONO }}>
                 {SHIFT_OPTIONS.map((h) => <option key={h} value={h}>{h} hrs</option>)}
               </select>
@@ -741,11 +745,11 @@ function PTODashboard() {
               {projection.currentBalance.toFixed(2)}<span style={{ fontSize: 20, marginLeft: 8, color: COLOR.goldDim }}>HRS</span>
             </div>
             <div className="tabular-nums" style={{ fontFamily: FONT_MONO, fontSize: "clamp(1.1rem, 3vw, 1.5rem)", color: COLOR.gold, paddingBottom: 4 }}>
-              ≈ {(projection.currentBalance / settings.workDayHours).toFixed(1)}<span style={{ fontSize: 13, marginLeft: 6, color: COLOR.goldDim }}>DAYS OFF</span>
+              ≈ {(projection.currentBalance / ptoDayHours(settings)).toFixed(1)}<span style={{ fontSize: 13, marginLeft: 6, color: COLOR.goldDim }}>DAYS OFF</span>
             </div>
           </div>
           <div style={{ marginTop: 8, fontSize: 12, color: COLOR.textMuted, fontFamily: FONT_MONO }}>
-            +{projection.currentRate.toFixed(2)} hrs / period · based on {settings.workDayHours}-hr work day ·{" "}
+            +{projection.currentRate.toFixed(2)} hrs / period · {ptoDayHours(settings)} hrs = 1 day off ·{" "}
             {projection.nextPeriod ? (
               <>next accrual {fmtShort(projection.nextPeriod)}{projection.nextRate !== projection.currentRate && <span style={{ color: COLOR.gold }}> (rate changes to {projection.nextRate.toFixed(2)})</span>}</>
             ) : "no further accruals scheduled"}
@@ -767,7 +771,7 @@ function PTODashboard() {
           <Stat label={`Accrued in ${today.getUTCFullYear()}`} value={`+${projection.accruedThisYear.toFixed(2)}`} tone="positive" />
           <Stat label={`Used in ${today.getUTCFullYear()}`} value={projection.usedThisYear ? `-${projection.usedThisYear.toFixed(2)}` : "0.00"} tone={projection.usedThisYear ? "negative" : undefined} />
           <Stat label={projection.planThisYear ? "Remaining plan" : "Usage plan"} value={projection.planThisYear ? projection.remainingPlanThisYear.toFixed(2) : `starts ${settings.planStartYear}`} />
-          <Stat label={`Projected · ${fmtShort(toUTC(settings.projectionEndDate))}`} value={projection.endBalance.toFixed(2)} suffix={`≈${(projection.endBalance / settings.workDayHours).toFixed(1)}d`} />
+          <Stat label={`Projected · ${fmtShort(toUTC(settings.projectionEndDate))}`} value={projection.endBalance.toFixed(2)} suffix={`≈${(projection.endBalance / ptoDayHours(settings)).toFixed(1)}d`} />
         </div>
 
         {projection.planThisYear > 0 && (
@@ -1016,7 +1020,7 @@ function PTODashboard() {
         )}
         {(logError || logType !== "holiday") && (
           <div style={{ marginTop: -4, marginBottom: 12, fontSize: 11, fontFamily: FONT_MONO, color: logError ? COLOR.negative : COLOR.textFaint }}>
-            {logError || (logType === "comp" ? `Comp can be used in 15-min steps (0.25 hr) up to a full ${settings.workDayHours}-hr shift per day.` : "PTO can be used in 15-min steps (0.25 hr).")}
+            {logError || (logType === "comp" ? `Comp can be used in 15-min steps (0.25 hr) up to a full ${settings.workDayHours}-hr shift per day.` : `PTO can be used in 15-min steps (0.25 hr) · a whole day is ${ptoDayHours(settings)} hrs.`)}
           </div>
         )}
         {tabEntries.length > 0 && (
@@ -1050,7 +1054,7 @@ function PTODashboard() {
                   <span className="tabular-nums" style={{ width: 64, flexShrink: 0, fontFamily: FONT_MONO, color: COLOR.textPrimary }}>{row.year}</span>
                   <span className="tabular-nums" style={{ width: 96, flexShrink: 0, fontFamily: FONT_MONO, color: COLOR.negative }}>-{row[logType].toFixed(2)} hrs</span>
                   <span className="tabular-nums" style={{ flex: 1, fontFamily: FONT_MONO, color: COLOR.textMuted }}>
-                    {logType === "holiday" ? `≈ ${(row.holiday / 8).toFixed(1)} holidays of ${holidayBank / 8}` : `≈ ${(row[logType] / settings.workDayHours).toFixed(1)} days`}
+                    {logType === "holiday" ? `≈ ${(row.holiday / 8).toFixed(1)} holidays of ${holidayBank / 8}` : `≈ ${(row[logType] / (logType === "pto" ? ptoDayHours(settings) : settings.workDayHours)).toFixed(1)} days`}
                   </span>
                 </div>
               ))}
