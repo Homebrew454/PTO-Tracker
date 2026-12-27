@@ -64,7 +64,7 @@ const DEFAULT_SETTINGS = {
   retirementDate: "",
   retirementBalanceOverride: "",
   retirementContinueAccrual: true,
-  holidayCount: 11,
+  holidayAnnualHours: 88,
   elbStartingBalance: 0,
   compStartingBalance: 0,
   compCap: 90,
@@ -232,7 +232,7 @@ function simulateRetirementDrawdown(settings, retirementDateStr, startBalance, c
 
 // ---------------------------------------------------------------------------
 // Comp time ledger — earned (OT hours x multiplier) minus used, in date order.
-// Earnings that would push the balance past the cap are only credited up to the cap.
+// Earnings past the yearly cap (total earned in the calendar year) are only credited up to the cap.
 // ---------------------------------------------------------------------------
 function compLedger(settings, compEarned, compUsedEntries, asOf, startYear) {
   // Comp is paid out at the end of every calendar year, so the balance resets to 0 on Jan 1.
@@ -253,7 +253,8 @@ function compLedger(settings, compEarned, compUsedEntries, asOf, startYear) {
     const y = toUTC(ev.date).getUTCFullYear();
     while (y > curYear) { payouts[curYear] = balance; balance = 0; curYear++; earnedYTD = 0; usedYTD = 0; }
     if (ev.kind === "earn") {
-      const c = Math.min(ev.hours, Math.max(0, cap - balance));
+      // Contract 16.02(b): at most 90 comp hrs can be accumulated per year — using comp doesn't free up room.
+      const c = Math.min(ev.hours, Math.max(0, cap - earnedYTD));
       credited[ev.id] = c; forfeited += ev.hours - c; balance += c; earnedYTD += c;
     } else { balance -= ev.hours; usedYTD += ev.hours; }
   }
@@ -475,7 +476,7 @@ function PTODashboard() {
     return t;
   }, [entries]);
   const holidayDay = ptoDayHours(settings);
-  const holidayBank = (Number(settings.holidayCount) || 0) * holidayDay;
+  const holidayBank = Number(settings.holidayAnnualHours) || 0;
   const holidayUsedThisYear = holidayUsedByYear[today.getUTCFullYear()] || 0;
   const holidayRemaining = holidayBank - holidayUsedThisYear;
   const holidayUsedNextYear = holidayUsedByYear[today.getUTCFullYear() + 1] || 0;
@@ -742,10 +743,10 @@ function PTODashboard() {
             <SettingField label="Days off (block 1)" value={settings.rotationOff1} type="number" onChange={(v) => setSettings((s) => ({ ...s, rotationOff1: Number(v) }))} />
             <SettingField label="Days on (block 2)" value={settings.rotationOn2} type="number" onChange={(v) => setSettings((s) => ({ ...s, rotationOn2: Number(v) }))} />
             <SettingField label="Days off (block 2)" value={settings.rotationOff2} type="number" onChange={(v) => setSettings((s) => ({ ...s, rotationOff2: Number(v) }))} />
-            <SettingField label="Floating holidays / year" value={settings.holidayCount} type="number" onChange={(v) => setSettings((s) => ({ ...s, holidayCount: Number(v) }))} />
+            <SettingField label="Floating holiday hrs / year (88, or 110 on 10s)" value={settings.holidayAnnualHours} type="number" onChange={(v) => setSettings((s) => ({ ...s, holidayAnnualHours: Number(v) }))} />
             <SettingField label="ELB balance on Jan 1, 2027 (hrs)" value={settings.elbStartingBalance} type="number" onChange={(v) => setSettings((s) => ({ ...s, elbStartingBalance: Number(v) }))} />
             <SettingField label={`Comp balance carried in (${today.getUTCFullYear()})`} value={settings.compStartingBalance} type="number" onChange={(v) => setSettings((s) => ({ ...s, compStartingBalance: Number(v) }))} />
-            <SettingField label="Comp time cap (hrs)" value={settings.compCap} type="number" onChange={(v) => setSettings((s) => ({ ...s, compCap: Number(v) }))} />
+            <SettingField label="Comp max earned / year (hrs)" value={settings.compCap} type="number" onChange={(v) => setSettings((s) => ({ ...s, compCap: Number(v) }))} />
             <SettingField label="Comp multiplier (x OT hrs)" value={settings.compMultiplier} type="number" onChange={(v) => setSettings((s) => ({ ...s, compMultiplier: Number(v) }))} />
             <div style={{ gridColumn: "1 / -1" }}>
               <SettingField label="Project balance through" value={settings.projectionEndDate} type="date" onChange={(v) => setSettings((s) => ({ ...s, projectionEndDate: v }))} />
@@ -866,13 +867,13 @@ function PTODashboard() {
               {holidayRemaining.toFixed(2)}<span style={{ fontSize: 13, marginLeft: 6, color: COLOR.goldDim }}>HRS LEFT</span>
             </div>
             <div style={{ marginTop: 4, fontSize: 12, color: COLOR.textMuted, fontFamily: FONT_MONO }}>
-              {holidayUsedThisYear.toFixed(2)} of {holidayBank.toFixed(0)} used · ≈ {(holidayRemaining / holidayDay).toFixed(1)} of {settings.holidayCount} holidays left
+              {holidayUsedThisYear.toFixed(2)} of {holidayBank.toFixed(0)} used · ≈ {(holidayRemaining / holidayDay).toFixed(1)} full holidays left
             </div>
             <div style={{ height: 4, width: "100%", background: COLOR.ruleFaint, marginTop: 10 }}>
               <div style={{ height: 4, width: `${holidayBank ? Math.min(100, (holidayUsedThisYear / holidayBank) * 100) : 0}%`, background: COLOR.gold }} />
             </div>
             <div style={{ marginTop: 8, fontSize: 10, color: COLOR.textFaint, fontFamily: FONT_MONO }}>
-              {holidayDay}-hr full or {holidayDay / 2}-hr half days · {settings.holidayCount} × {holidayDay} = {holidayBank} hrs · resets Jan 1 · unused hours paid on the first check of the new year
+              {holidayDay}-hr full or {holidayDay / 2}-hr half days · {holidayBank}-hr bank (change in Settings) · resets Jan 1 · unused hours paid on the first check of the new year
               {holidayUsedNextYear > 0 && <span style={{ color: COLOR.gold }}> · {holidayUsedNextYear.toFixed(2)} hrs already scheduled in {today.getUTCFullYear() + 1}</span>}
             </div>
           </div>
@@ -912,18 +913,18 @@ function PTODashboard() {
               {hasFutureComp && <span style={{ color: COLOR.gold }}> · {compYearEnd.balance.toFixed(2)} after scheduled</span>}
             </div>
             <div style={{ display: "flex", justifyContent: "space-between", fontSize: 10, marginTop: 10, marginBottom: 4, fontFamily: FONT_MONO, color: COLOR.textFaint }}>
-              <span>CAP {compCap.toFixed(0)} HRS</span>
-              <span style={{ color: comp.balance >= compCap - 0.005 ? COLOR.negative : COLOR.textFaint }}>{compCap ? Math.min(100, Math.max(0, (comp.balance / compCap) * 100)).toFixed(0) : 0}%</span>
+              <span>YEARLY CAP {compCap.toFixed(0)} HRS</span>
+              <span style={{ color: comp.earnedYTD >= compCap - 0.005 ? COLOR.negative : COLOR.textFaint }}>{comp.earnedYTD.toFixed(2)} earned · {Math.max(0, compCap - comp.earnedYTD).toFixed(2)} left to earn</span>
             </div>
             <div style={{ height: 4, width: "100%", background: COLOR.ruleFaint }}>
-              <div style={{ height: 4, width: `${compCap ? Math.min(100, Math.max(0, (comp.balance / compCap) * 100)) : 0}%`, background: comp.balance >= compCap - 0.005 ? COLOR.negative : COLOR.gold }} />
+              <div style={{ height: 4, width: `${compCap ? Math.min(100, Math.max(0, (comp.earnedYTD / compCap) * 100)) : 0}%`, background: comp.earnedYTD >= compCap - 0.005 ? COLOR.negative : COLOR.gold }} />
             </div>
             <div style={{ marginTop: 8, fontSize: 10, color: COLOR.textFaint, fontFamily: FONT_MONO }}>
               Use in 15-min steps up to a full shift · unused balance paid out at year end ({Math.max(0, compYearEnd.balance).toFixed(2)} hrs projected Dec 31) · resets to 0 Jan 1
             </div>
             {compAll.forfeited > 0.005 && (
               <div style={{ marginTop: 6, fontSize: 11, color: COLOR.negative, fontFamily: FONT_MONO }}>
-                {compAll.forfeited.toFixed(2)} earned hrs went over the {compCap.toFixed(0)}-hr cap and weren't credited
+                {compAll.forfeited.toFixed(2)} earned hrs went over the {compCap.toFixed(0)}-hr yearly cap and weren't credited
               </div>
             )}
           </div>
@@ -948,7 +949,7 @@ function PTODashboard() {
           </button>
           <div style={{ fontSize: 10, width: "100%", color: COLOR.textFaint, fontFamily: FONT_MONO }}>
             {Number(compFormOT) > 0
-              ? `${Number(compFormOT).toFixed(2)} OT hrs × ${compMult} = +${(Number(compFormOT) * compMult).toFixed(2)} comp hrs${comp.balance + Number(compFormOT) * compMult > compCap ? ` — only ${Math.max(0, compCap - comp.balance).toFixed(2)} fit under the ${compCap.toFixed(0)}-hr cap` : ""}`
+              ? `${Number(compFormOT).toFixed(2)} OT hrs × ${compMult} = +${(Number(compFormOT) * compMult).toFixed(2)} comp hrs${compYearEnd.earnedYTD + Number(compFormOT) * compMult > compCap ? ` — only ${Math.max(0, compCap - compYearEnd.earnedYTD).toFixed(2)} left under the ${compCap.toFixed(0)}-hr yearly cap` : ""}`
               : `Enter overtime hours worked — comp is credited at ${compMult}× (4 OT hrs = ${(4 * compMult).toFixed(2)} comp hrs). Log comp hours you take off in the section below.`}
           </div>
         </div>
@@ -1092,7 +1093,7 @@ function PTODashboard() {
                   <span className="tabular-nums" style={{ width: 64, flexShrink: 0, fontFamily: FONT_MONO, color: COLOR.textPrimary }}>{row.year}</span>
                   <span className="tabular-nums" style={{ width: 96, flexShrink: 0, fontFamily: FONT_MONO, color: COLOR.negative }}>-{row[logType].toFixed(2)} hrs</span>
                   <span className="tabular-nums" style={{ flex: 1, fontFamily: FONT_MONO, color: COLOR.textMuted }}>
-                    {logType === "holiday" ? `≈ ${(row.holiday / holidayDay).toFixed(1)} holidays of ${settings.holidayCount}` : `≈ ${(row[logType] / (logType === "comp" ? settings.workDayHours : ptoDayHours(settings))).toFixed(1)} days`}
+                    {logType === "holiday" ? `≈ ${(row.holiday / holidayDay).toFixed(1)} holidays` : `≈ ${(row[logType] / (logType === "comp" ? settings.workDayHours : ptoDayHours(settings))).toFixed(1)} days`}
                   </span>
                 </div>
               ))}
