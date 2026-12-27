@@ -1,4 +1,4 @@
-const CACHE_NAME = "pto-tracker-v13";
+const CACHE_NAME = "pto-tracker-v15";
 const APP_SHELL = [
   "./",
   "./index.html",
@@ -8,9 +8,14 @@ const APP_SHELL = [
   "./icons/icon-maskable-512.png",
 ];
 
+// Pre-cache the app for offline use. cache: "reload" skips the browser's HTTP cache,
+// so a new version never gets stored with a stale copy of the old page.
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL)).catch(() => {})
+    caches.open(CACHE_NAME)
+      .then((cache) => Promise.all(APP_SHELL.map((url) =>
+        fetch(new Request(url, { cache: "reload" })).then((res) => { if (res.ok) return cache.put(url, res); }).catch(() => {})
+      )))
   );
   self.skipWaiting();
 });
@@ -19,34 +24,25 @@ self.addEventListener("activate", (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
       Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
-    )
+    ).then(() => self.clients.claim())
   );
-  self.clients.claim();
 });
 
-// Cache-first for the app shell, network-first (with cache fallback) for everything else.
+// Network first for everything: always load the newest version when online,
+// and fall back to the saved copy only when there's no connection.
 self.addEventListener("fetch", (event) => {
   const req = event.request;
   if (req.method !== "GET") return;
-
-  const isAppShell = APP_SHELL.some((path) => req.url.endsWith(path.replace("./", "/")) || req.url.endsWith(path));
-
-  if (isAppShell) {
-    event.respondWith(
-      caches.match(req).then((cached) => cached || fetch(req))
-    );
-    return;
-  }
-
+  const isPage = req.mode === "navigate";
   event.respondWith(
-    fetch(req)
+    fetch(isPage ? new Request(req, { cache: "no-cache" }) : req)
       .then((res) => {
         if (res && (res.ok || res.type === "opaque")) {
           const clone = res.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(req, clone)).catch(() => {});
+          caches.open(CACHE_NAME).then((cache) => cache.put(isPage ? "./index.html" : req, clone)).catch(() => {});
         }
         return res;
       })
-      .catch(() => caches.match(req))
+      .catch(() => caches.match(req).then((hit) => hit || (isPage ? caches.match("./index.html") : undefined)))
   );
 });
