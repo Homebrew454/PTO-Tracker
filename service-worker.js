@@ -1,4 +1,4 @@
-const CACHE_NAME = "pto-tracker-v11";
+const CACHE_NAME = "pto-tracker-v12";
 const APP_SHELL = [
   "./",
   "./index.html",

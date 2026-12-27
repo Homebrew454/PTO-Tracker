@@ -64,7 +64,8 @@ const DEFAULT_SETTINGS = {
   retirementDate: "",
   retirementBalanceOverride: "",
   retirementContinueAccrual: true,
-  holidayAnnualHours: 88,
+  holidayCount: 11,
+  elbStartingBalance: 0,
   compStartingBalance: 0,
   compCap: 90,
   compMultiplier: 1.5,
@@ -75,12 +76,14 @@ const TYPES = {
   pto: { label: "PTO", short: "PTO" },
   holiday: { label: "Floating Holiday", short: "Holiday" },
   comp: { label: "Comp Time", short: "Comp" },
+  elb: { label: "ELB (Sick)", short: "ELB" },
 };
 const SHIFT_OPTIONS = [8.5, 10];
 // A whole day of PTO counts as 8 hrs on an 8.5-hr shift, 10 hrs on a 10-hr shift.
-// Floating holidays are always 8 (or 4); comp can be used up to the full shift.
+// Holidays and ELB follow the same 8/10 rule; comp can be used up to the full shift.
 const ptoDayHours = (s) => (Number(s.workDayHours) >= 10 ? 10 : 8);
-const defaultHoursFor = (type, s) => (type === "holiday" ? 8 : type === "comp" ? Number(s.workDayHours) : ptoDayHours(s));
+// PTO, holidays and ELB: a whole day is 8 hrs (10 on a 10-hr shift). Comp defaults to the full shift.
+const defaultHoursFor = (type, s) => (type === "comp" ? Number(s.workDayHours) : ptoDayHours(s));
 const entryType = (e) => (e && TYPES[e.type] ? e.type : "pto");
 
 // ---------------------------------------------------------------------------
@@ -471,7 +474,8 @@ function PTODashboard() {
     entries.forEach((e) => { if (entryType(e) === "holiday") { const y = toUTC(e.date).getUTCFullYear(); t[y] = (t[y] || 0) + Number(e.hours || 0); } });
     return t;
   }, [entries]);
-  const holidayBank = Number(settings.holidayAnnualHours) || 0;
+  const holidayDay = ptoDayHours(settings);
+  const holidayBank = (Number(settings.holidayCount) || 0) * holidayDay;
   const holidayUsedThisYear = holidayUsedByYear[today.getUTCFullYear()] || 0;
   const holidayRemaining = holidayBank - holidayUsedThisYear;
   const holidayUsedNextYear = holidayUsedByYear[today.getUTCFullYear() + 1] || 0;
@@ -486,6 +490,13 @@ function PTODashboard() {
   const compBalanceForYear = (y) => compLedger(settings, compEarned, compUsedEntries, new Date(Date.UTC(y, 11, 31)), thisYear).balance;
   const compCap = Number(settings.compCap) || 0;
   const compMult = Number(settings.compMultiplier) || 1.5;
+  // ELB (Extended Leave Bank, formerly sick leave) — fixed starting balance from Jan 1, 2027, no accrual, no year-end reset.
+  const elbUsed = useMemo(() => entries.filter((e) => entryType(e) === "elb"), [entries]);
+  const elbUsedToDate = elbUsed.filter((e) => toUTC(e.date).getTime() <= today.getTime()).reduce((t, e) => t + Number(e.hours || 0), 0);
+  const elbUsedAll = elbUsed.reduce((t, e) => t + Number(e.hours || 0), 0);
+  const elbBalance = (Number(settings.elbStartingBalance) || 0) - elbUsedToDate;
+  const elbAfterScheduled = (Number(settings.elbStartingBalance) || 0) - elbUsedAll;
+  const elbUsedThisYear = elbUsed.filter((e) => toUTC(e.date).getUTCFullYear() === today.getUTCFullYear()).reduce((t, e) => t + Number(e.hours || 0), 0);
   const hasFutureComp = Math.abs(compYearEnd.balance - comp.balance) > 0.005;
 
   const retirementBalanceAuto = useMemo(
@@ -502,10 +513,15 @@ function PTODashboard() {
     [settings, retirementStartBalance, rateChanges]
   );
 
-  // PTO and comp: 15-minute (0.25 hr) steps. Comp is also limited to one full shift per day and to the balance on hand.
+  // PTO, comp and ELB: 15-minute (0.25 hr) steps. Comp is also limited to one full shift per day and to the balance on hand.
   const compHoursProblem = (hrs, totalHrs = hrs, dateStr = formDate) => {
     if (logType === "holiday") return "";
-    if (Math.abs(hrs * 4 - Math.round(hrs * 4)) > 1e-9) return `${logType === "comp" ? "Comp time" : "PTO"} is used in 15-minute steps (0.25, 0.5, 0.75 …).`;
+    if (Math.abs(hrs * 4 - Math.round(hrs * 4)) > 1e-9) return `${TYPES[logType].short === "Comp" ? "Comp time" : TYPES[logType].short} is used in 15-minute steps (0.25, 0.5, 0.75 …).`;
+    if (logType === "elb") {
+      if (hrs > settings.workDayHours + 1e-9) return `ELB can't exceed your scheduled shift (${settings.workDayHours} hrs) per day.`;
+      if (totalHrs > elbAfterScheduled + 1e-9) return `Not enough ELB — ${Math.max(0, elbAfterScheduled).toFixed(2)} hrs available.`;
+      return "";
+    }
     if (logType !== "comp") return "";
     if (hrs > settings.workDayHours + 1e-9) return `Comp time can't exceed one full shift (${settings.workDayHours} hrs) per day.`;
     const y = dateStr ? toUTC(dateStr).getUTCFullYear() : thisYear;
@@ -640,10 +656,10 @@ function PTODashboard() {
     const totals = {};
     entries.forEach((e) => {
       const y = toUTC(e.date).getUTCFullYear();
-      if (!totals[y]) totals[y] = { pto: 0, holiday: 0, comp: 0 };
+      if (!totals[y]) totals[y] = { pto: 0, holiday: 0, comp: 0, elb: 0 };
       totals[y][entryType(e)] += Number(e.hours || 0);
     });
-    return Object.keys(totals).map((y) => ({ year: Number(y), ...totals[y], hours: totals[y].pto + totals[y].holiday + totals[y].comp })).sort((a, b) => b.year - a.year);
+    return Object.keys(totals).map((y) => ({ year: Number(y), ...totals[y], hours: totals[y].pto + totals[y].holiday + totals[y].comp + totals[y].elb })).sort((a, b) => b.year - a.year);
   }, [entries]);
   const usagePct = projection.planThisYear ? Math.min(100, (projection.usedThisYear / projection.planThisYear) * 100) : 0;
 
@@ -693,6 +709,7 @@ function PTODashboard() {
             ["pto", "PTO", projection.currentBalance],
             ["holiday", "Holidays", holidayRemaining],
             ["comp", "Comp", comp.balance],
+            ["elb", "ELB", elbBalance],
           ].map(([t, label, bal], i) => (
             <button key={t} onClick={() => chooseLogType(t)}
               style={{ flex: 1, padding: "10px 6px", border: "none", borderLeft: i ? `1px solid ${COLOR.rule}` : "none", borderBottom: `2px solid ${logType === t ? COLOR.gold : "transparent"}`, background: logType === t ? COLOR.goldSoft : "transparent", color: logType === t ? COLOR.gold : COLOR.textMuted, cursor: "pointer" }}>
@@ -725,7 +742,8 @@ function PTODashboard() {
             <SettingField label="Days off (block 1)" value={settings.rotationOff1} type="number" onChange={(v) => setSettings((s) => ({ ...s, rotationOff1: Number(v) }))} />
             <SettingField label="Days on (block 2)" value={settings.rotationOn2} type="number" onChange={(v) => setSettings((s) => ({ ...s, rotationOn2: Number(v) }))} />
             <SettingField label="Days off (block 2)" value={settings.rotationOff2} type="number" onChange={(v) => setSettings((s) => ({ ...s, rotationOff2: Number(v) }))} />
-            <SettingField label="Floating holiday hrs / year" value={settings.holidayAnnualHours} type="number" onChange={(v) => setSettings((s) => ({ ...s, holidayAnnualHours: Number(v) }))} />
+            <SettingField label="Floating holidays / year" value={settings.holidayCount} type="number" onChange={(v) => setSettings((s) => ({ ...s, holidayCount: Number(v) }))} />
+            <SettingField label="ELB balance on Jan 1, 2027 (hrs)" value={settings.elbStartingBalance} type="number" onChange={(v) => setSettings((s) => ({ ...s, elbStartingBalance: Number(v) }))} />
             <SettingField label={`Comp balance carried in (${today.getUTCFullYear()})`} value={settings.compStartingBalance} type="number" onChange={(v) => setSettings((s) => ({ ...s, compStartingBalance: Number(v) }))} />
             <SettingField label="Comp time cap (hrs)" value={settings.compCap} type="number" onChange={(v) => setSettings((s) => ({ ...s, compCap: Number(v) }))} />
             <SettingField label="Comp multiplier (x OT hrs)" value={settings.compMultiplier} type="number" onChange={(v) => setSettings((s) => ({ ...s, compMultiplier: Number(v) }))} />
@@ -848,16 +866,36 @@ function PTODashboard() {
               {holidayRemaining.toFixed(2)}<span style={{ fontSize: 13, marginLeft: 6, color: COLOR.goldDim }}>HRS LEFT</span>
             </div>
             <div style={{ marginTop: 4, fontSize: 12, color: COLOR.textMuted, fontFamily: FONT_MONO }}>
-              {holidayUsedThisYear.toFixed(2)} of {holidayBank.toFixed(0)} used · ≈ {(holidayRemaining / 8).toFixed(1)} full holidays
+              {holidayUsedThisYear.toFixed(2)} of {holidayBank.toFixed(0)} used · ≈ {(holidayRemaining / holidayDay).toFixed(1)} of {settings.holidayCount} holidays left
             </div>
             <div style={{ height: 4, width: "100%", background: COLOR.ruleFaint, marginTop: 10 }}>
               <div style={{ height: 4, width: `${holidayBank ? Math.min(100, (holidayUsedThisYear / holidayBank) * 100) : 0}%`, background: COLOR.gold }} />
             </div>
             <div style={{ marginTop: 8, fontSize: 10, color: COLOR.textFaint, fontFamily: FONT_MONO }}>
-              Use in 8-hr (full) or 4-hr (half) blocks · resets Jan 1 · unused hours paid out at year end
+              {holidayDay}-hr full or {holidayDay / 2}-hr half days · {settings.holidayCount} × {holidayDay} = {holidayBank} hrs · resets Jan 1 · unused hours paid on the first check of the new year
               {holidayUsedNextYear > 0 && <span style={{ color: COLOR.gold }}> · {holidayUsedNextYear.toFixed(2)} hrs already scheduled in {today.getUTCFullYear() + 1}</span>}
             </div>
           </div>
+          </div>
+        )}
+
+        {logType === "elb" && (
+          <div style={{ marginBottom: 32, padding: "16px 18px", background: COLOR.surface, border: `1px solid ${COLOR.rule}`, borderTop: `2px solid ${COLOR.gold}` }}>
+            <div style={{ fontSize: 10, letterSpacing: "0.2em", textTransform: "uppercase", color: COLOR.textFaint, marginBottom: 4 }}>Extended Leave Bank (ELB) · as of {fmtShort(today)}</div>
+            <div className="tabular-nums" style={{ fontFamily: FONT_MONO, fontSize: 28, lineHeight: 1.1, color: elbBalance < 0 ? COLOR.negative : COLOR.textPrimary }}>
+              {elbBalance.toFixed(2)}<span style={{ fontSize: 13, marginLeft: 6, color: COLOR.goldDim }}>HRS</span>
+            </div>
+            <div style={{ marginTop: 4, fontSize: 12, color: COLOR.textMuted, fontFamily: FONT_MONO }}>
+              ≈ {(elbBalance / ptoDayHours(settings)).toFixed(1)} days · -{elbUsedThisYear.toFixed(2)} used in {today.getUTCFullYear()}
+              {Math.abs(elbAfterScheduled - elbBalance) > 0.005 && <span style={{ color: COLOR.gold }}> · {elbAfterScheduled.toFixed(2)} after scheduled</span>}
+            </div>
+            <div style={{ marginTop: 8, fontSize: 12, color: COLOR.textMuted, fontFamily: FONT_MONO }}>
+              Retirement value (30%): <span style={{ color: COLOR.gold }}>{(Math.max(0, elbBalance) * 0.3).toFixed(2)} hrs</span>
+            </div>
+            <div style={{ marginTop: 8, fontSize: 10, color: COLOR.textFaint, fontFamily: FONT_MONO }}>
+              {Number(settings.elbStartingBalance) ? "" : "Set your Jan 1, 2027 ELB balance in Settings (your unused sick leave as of Dec 31, 2026). · "}
+              Doesn't accrue or reset · 15-min steps, {ptoDayHours(settings)} hrs = a full day · contract 8.07: 30% convertible to cash at retirement (age 50+ with 20+ yrs)
+            </div>
           </div>
         )}
 
@@ -939,7 +977,7 @@ function PTODashboard() {
 
         {/* Log time off */}
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 12 }}>
-          <div style={sectionLabel}>{logType === "comp" ? "Log Comp Time Used" : logType === "holiday" ? "Log Holiday Used" : "Log Time Off"}</div>
+          <div style={sectionLabel}>{logType === "comp" ? "Log Comp Time Used" : logType === "holiday" ? "Log Holiday Used" : logType === "elb" ? "Log ELB Used" : "Log Time Off"}</div>
           <div style={{ display: "flex", border: `1px solid ${COLOR.rule}` }}>
             <button onClick={() => setLogMode("single")}
               style={{ fontSize: 11, padding: "4px 12px", fontFamily: FONT_MONO, background: logMode === "single" ? COLOR.goldSoft : "transparent", color: logMode === "single" ? COLOR.gold : COLOR.textMuted, border: "none", cursor: "pointer" }}>
@@ -962,7 +1000,7 @@ function PTODashboard() {
               <label style={labelStyle}>Hours</label>
               {logType === "holiday" ? (
                 <select value={formHours} onChange={(e) => setFormHours(e.target.value)} style={{ ...inputStyle, fontFamily: FONT_MONO, width: 110 }}>
-                  <option value="8">8 (full)</option><option value="4">4 (half)</option>
+                  <option value={holidayDay}>{holidayDay} (full)</option><option value={holidayDay / 2}>{holidayDay / 2} (half)</option>
                 </select>
               ) : (
                 <input type="number" min="0.25" step="0.25" max={logType === "comp" ? settings.workDayHours : undefined} value={formHours} onChange={(e) => setFormHours(e.target.value)} className="tabular-nums" style={{ ...inputStyle, fontFamily: FONT_MONO, width: 90 }} />
@@ -990,7 +1028,7 @@ function PTODashboard() {
               <label style={labelStyle}>Hours / day</label>
               {logType === "holiday" ? (
                 <select value={rangeHours} onChange={(e) => setRangeHours(e.target.value)} style={{ ...inputStyle, fontFamily: FONT_MONO, width: 110 }}>
-                  <option value="8">8 (full)</option><option value="4">4 (half)</option>
+                  <option value={holidayDay}>{holidayDay} (full)</option><option value={holidayDay / 2}>{holidayDay / 2} (half)</option>
                 </select>
               ) : (
                 <input type="number" min="0.25" step="0.25" max={logType === "comp" ? settings.workDayHours : undefined} value={rangeHours} onChange={(e) => setRangeHours(e.target.value)} className="tabular-nums" style={{ ...inputStyle, fontFamily: FONT_MONO, width: 90 }} />
@@ -1020,7 +1058,7 @@ function PTODashboard() {
         )}
         {(logError || logType !== "holiday") && (
           <div style={{ marginTop: -4, marginBottom: 12, fontSize: 11, fontFamily: FONT_MONO, color: logError ? COLOR.negative : COLOR.textFaint }}>
-            {logError || (logType === "comp" ? `Comp can be used in 15-min steps (0.25 hr) up to a full ${settings.workDayHours}-hr shift per day.` : `PTO can be used in 15-min steps (0.25 hr) · a whole day is ${ptoDayHours(settings)} hrs.`)}
+            {logError || (logType === "comp" ? `Comp can be used in 15-min steps (0.25 hr) up to a full ${settings.workDayHours}-hr shift per day.` : `${TYPES[logType].short} can be used in 15-min steps (0.25 hr) · a whole day is ${ptoDayHours(settings)} hrs.`)}
           </div>
         )}
         {tabEntries.length > 0 && (
@@ -1054,7 +1092,7 @@ function PTODashboard() {
                   <span className="tabular-nums" style={{ width: 64, flexShrink: 0, fontFamily: FONT_MONO, color: COLOR.textPrimary }}>{row.year}</span>
                   <span className="tabular-nums" style={{ width: 96, flexShrink: 0, fontFamily: FONT_MONO, color: COLOR.negative }}>-{row[logType].toFixed(2)} hrs</span>
                   <span className="tabular-nums" style={{ flex: 1, fontFamily: FONT_MONO, color: COLOR.textMuted }}>
-                    {logType === "holiday" ? `≈ ${(row.holiday / 8).toFixed(1)} holidays of ${holidayBank / 8}` : `≈ ${(row[logType] / (logType === "pto" ? ptoDayHours(settings) : settings.workDayHours)).toFixed(1)} days`}
+                    {logType === "holiday" ? `≈ ${(row.holiday / holidayDay).toFixed(1)} holidays of ${settings.holidayCount}` : `≈ ${(row[logType] / (logType === "comp" ? settings.workDayHours : ptoDayHours(settings))).toFixed(1)} days`}
                   </span>
                 </div>
               ))}
