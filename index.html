@@ -638,7 +638,10 @@ function PTODashboard() {
           `Import backup from ${data.exportedAt || "unknown date"}? This replaces your current settings, ${entries.length} logged entr${entries.length === 1 ? "y" : "ies"}, and ${rateChanges.length} rate change${rateChanges.length === 1 ? "" : "s"}, and ${compEarned.length} comp-earned entr${compEarned.length === 1 ? "y" : "ies"} currently on this device.`
         );
         if (!proceed) return;
-        setSettings({ ...DEFAULT_SETTINGS, ...data.settings });
+        const imported = { ...DEFAULT_SETTINGS, ...data.settings };
+        // Older backups (PTO Tracker v9 and earlier) used an 8-hr shift; a full shift is now 8.5 or 10.
+        if (!SHIFT_OPTIONS.includes(Number(imported.workDayHours))) imported.workDayHours = 8.5;
+        setSettings(imported);
         setEntries(Array.isArray(data.entries) ? data.entries : []);
         setRateChanges(Array.isArray(data.rateChanges) ? data.rateChanges : []);
         setCompEarned(Array.isArray(data.compEarned) ? data.compEarned : []);
