@@ -1,13 +1,13 @@
 {
-  "name": "PTO Tracker — Duty Log",
-  "short_name": "PTO Tracker",
-  "description": "Personal PTO balance tracker: accrual, usage logging, rotating-shift support, and a running projection.",
+  "name": "Off Duty — Time Off Tracker",
+  "short_name": "Off Duty",
+  "description": "Time-off tracker for PTO, floating holidays, comp time and ELB on a rotating shift schedule.",
   "start_url": "./index.html",
   "scope": "./",
   "display": "standalone",
   "orientation": "portrait-primary",
-  "background_color": "#0E141B",
-  "theme_color": "#0E141B",
+  "background_color": "#1A120C",
+  "theme_color": "#1A120C",
   "icons": [
     { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
     { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
